@@ -2,7 +2,8 @@
 \usepackage[margin=1in]{geometry}
 \usepackage{graphicx,float,booktabs,tabularx,enumitem,xcolor,fancyhdr}
 \usepackage[hidelinks]{hyperref}
-\usepackage{titlesec}
+\usepackage{titlesec,listings,longtable}
+\lstset{basicstyle=\ttfamily\footnotesize,breaklines=true,frame=single,columns=fullflexible,keepspaces=true,showstringspaces=false,numbers=left,numberstyle=\tiny\color{gray},xleftmargin=1.5em}
 \titleformat{\chapter}[display]{\normalfont\huge\bfseries\raggedleft}{\chaptertitlename\ \thechapter}{10pt}{\Huge\centering}
 \pagestyle{fancy}\fancyhf{}\fancyhead[L]{\thepage\ \ UCS503P -- Software Engineering Project}\renewcommand{\headrulewidth}{0pt}
 \fancypagestyle{plain}{\fancyhf{}\fancyfoot[C]{\thepage}}
@@ -28,6 +29,7 @@ November 2026
 
 \tableofcontents
 \listoffigures
+\lstlistoflistings
 
 \chapter{Introduction}
 \section{Background and Context}
@@ -129,6 +131,311 @@ For each job the worker prepares a workspace at the failing commit, installs dep
 
 \subsection{Dashboard and Observability}
 Routes are protected by GitHub sign-in. The Overview page shows the 7-day CI pass rate and average build time; the Pull Requests page shows each PR's CI result and build time; the AI Fixes page shows live progress for each run (cloning, installing, running tests, attempt $n$/3, opening the PR) and a Re-run button for failed or skipped runs (\code{POST /ai/logs/:id/retry}). Repositories, Branches, Activity and Settings pages complete the workspace. Each run is stored as a single \code{AILog} (queued $\to$ running $\to$ success/failed/skipped) with failing stage, attempt count, branch, PR URL, affected files and raw test output. Metrics that are not actually measured are shown as ``N/A'' rather than invented.
+
+\chapter{Coding}
+This chapter presents the key parts of the source code. The snippets come unchanged from the repository (\url{https://github.com/Yuvraj-Malik/GitMind}); long functions are shortened where marked.
+
+\section{Code Organisation}
+\begin{verbatim}
+code/
+  frontend/   React + Vite dashboard (pages, lib/api.js, lib/socket.js, store.js)
+  backend/    Express API: controllers, middleware/auth.js, services
+              (ciService, githubService, queueService, notificationService),
+              sockets, webhooks (githubReceiver.js, eventRouter.js)
+  ai-worker/  BullMQ consumer: queue/worker.js, jobs/fixJob.js,
+              agents/fixerAgent.js, tools (githubOps, repoWorkspace, shell)
+  shared/     Mongoose models (User, Repository, PullRequest, AILog,
+              CheckRun, Notification), constants, fix guards
+\end{verbatim}
+
+\section{Webhook Signature Verification}
+Every GitHub webhook is authenticated with an HMAC-SHA256 signature before it is processed. If no secret is configured the request is rejected, and the comparison uses a constant-time function to avoid timing attacks.
+\begin{lstlisting}[caption={backend/src/webhooks/githubReceiver.js}]
+function computeSignature(secret, rawBody) {
+  return "sha256=" + crypto.createHmac("sha256", secret).update(rawBody).digest("hex");
+}
+
+function verifyGithubSignature(req, res, next) {
+  const secret = env.githubWebhookSecret;
+  if (!secret) {
+    return res.status(503).json({ error: "Webhook secret not configured on server" });
+  }
+  if (!req.rawBody) return res.status(400).json({ error: "Missing raw body" });
+
+  const signature = req.get("x-hub-signature-256") || "";
+  const expected = computeSignature(secret, req.rawBody);
+  const sigBuffer = Buffer.from(signature);
+  const expBuffer = Buffer.from(expected);
+  if (sigBuffer.length !== expBuffer.length || !crypto.timingSafeEqual(sigBuffer, expBuffer)) {
+    return res.status(401).json({ error: "Invalid GitHub signature" });
+  }
+  return next();
+}
+\end{lstlisting}
+
+\section{Deciding Whether a Check Run Needs a Fix}
+\code{decideCheckRun} is a pure function, which makes it easy to unit-test. It ignores anything that is not a completed failure on an allowed repository, and it refuses to act on Git-Mind's own \code{ai/fix-*} branches, which would otherwise create an endless loop.
+\begin{lstlisting}[caption={backend/src/webhooks/eventRouter.js}]
+function decideCheckRun(payload, allowedRepos = env.allowedRepos) {
+  const run = payload?.check_run;
+  if (payload?.action !== "completed" || !run) return { action: "ignore", reason: "not a completed check_run" };
+  if (run.conclusion !== "failure") return { action: "ignore", reason: `conclusion=${run.conclusion}` };
+
+  const repoFullName = payload?.repository?.full_name;
+  if (allowedRepos.length > 0 && !allowedRepos.includes(repoFullName.toLowerCase())) {
+    return { action: "ignore", reason: `repo ${repoFullName} not in ALLOWED_REPOS` };
+  }
+  const headBranch = run.check_suite?.head_branch || run.pull_requests?.[0]?.head?.ref;
+  if (isAiFixBranch(headBranch)) {
+    return { action: "ignore", reason: `self-trigger guard: ${headBranch} is an AI fix branch` };
+  }
+  const pr = run.pull_requests?.[0];
+  return { action: "enqueue", job: { repoFullName, cloneUrl: payload.repository.clone_url,
+    headSha: run.head_sha, headBranch, prNumber: pr?.number || null,
+    baseBranch: headBranch, checkName: run.name, checkRunId: run.id } };
+}
+\end{lstlisting}
+
+\section{De-duplicated Job Queue}
+The BullMQ job id is built from the repository name and the commit SHA. GitHub may deliver the same event more than once, and the recovery sweep may find the same failure again, but only one job per commit is ever created.
+\begin{lstlisting}[caption={backend/src/services/queueService.js}]
+async function createWebhookFixJob(payload) {
+  const queue = getQueue();
+  const jobId = fixJobId(payload.repoFullName, payload.headSha);
+  const existing = await queue.getJob(jobId);
+  if (existing) return { job: existing, deduped: true };
+  const job = await queue.add("fix-code", { ...payload, trigger: "webhook" }, { jobId });
+  return { job, deduped: false };
+}
+\end{lstlisting}
+
+\section{Fixer Retry Loop}
+The worker asks the model for a patch up to three times. Quota errors stop immediately (retrying only burns more quota), while generation and verification failures are retried. Each step is reported to the dashboard through \code{progress()}.
+\begin{lstlisting}[caption={ai-worker/src/agents/fixerAgent.js (shortened)}]
+for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+  try {
+    await progress(`Asking the model for a patch (attempt ${attempt}/${maxAttempts})`, { attempt });
+    let text;
+    try {
+      const response = await llm.invoke(buildPrompt({ files, contextFiles, errorContext }));
+      text = contentToString(response?.content ?? response);
+    } catch (err) {
+      if (/429|quota|rate.?limit|RESOURCE_EXHAUSTED/i.test(err.message || "")) {
+        throw new FixerError("llm_rate_limited", `LLM quota/rate limit hit: ...`);
+      }
+      throw new FixerError("llm_generation", `LLM call failed: ${err.message}`, { retryable: true });
+    }
+    const patch = extractPatch(text, files);
+    if (patch.files.length === 0) {
+      throw new FixerError("llm_generation", "Could not extract a code block", { retryable: true });
+    }
+    const result = await commit({ prNumber, patchProposal: patch, repoDir: repo.dir,
+      allowedFiles: files.map((f) => f.filepath), verify, push, token: repo.token,
+      onProgress: progress });
+    return { ok: true, attempt, prUrl: result.prUrl, summary: patch.summary };
+  } catch (err) { /* retry if err.retryable and attempts remain, else fail */ }
+}
+\end{lstlisting}
+
+\section{Prompt-Injection Defence and Patch Validation}
+Test output comes from the repository being fixed, so it is treated as untrusted: anything that could pretend to be a code block or close the untrusted tag is neutralised. The model's patch is then checked: it may change only the files it was offered and never a test file.
+\begin{lstlisting}[caption={fixerAgent.js and tools/githubOps.js}]
+function sanitizeUntrusted(text) {
+  return String(text || "")
+    .replace(/```/g, "'''")
+    .replace(/^#{3,}/gm, "#")
+    .replace(/<\/?untrusted_test_output>/gi, "[tag removed]");
+}
+
+function validatePatchFiles(patchFiles, allowedFiles) {
+  const allowed = new Set((allowedFiles || []).map((f) => f.replace(/\\/g, "/")));
+  for (const f of patchFiles) {
+    const p = f.filepath.replace(/\\/g, "/");
+    if (isTestFile(p)) {
+      throw new FixerError("verification", `Rejected patch: it modifies test file ${p}.`, { retryable: true });
+    }
+    if (allowed.size > 0 && !allowed.has(p)) {
+      throw new FixerError("verification", `Rejected patch: ${p} is not one of the files you may modify.`, { retryable: true });
+    }
+  }
+}
+\end{lstlisting}
+
+\section{Verify-Then-Commit}
+This is the project's central safety control. The patch is written on a new branch, the project's own tests are re-run, and only a passing result is committed. On any failure the original files are restored and the index is cleared, so the next attempt starts clean.
+\begin{lstlisting}[caption={ai-worker/src/tools/githubOps.js, createFixBranchAndCommit (shortened)}]
+const branch = `${AI_FIX_BRANCH_PREFIX}pr-${prNumber || "manual"}-${Date.now()}`;
+await git.checkoutLocalBranch(branch);
+const originals = [];
+try {
+  for (const file of filesToPatch) {
+    const fullPath = path.resolve(repoDir, file.filepath);
+    if (!isWithin(repoDir, fullPath)) {
+      throw new FixerError("safety_guard", `SAFETY GUARD: Path traversal detected: ${file.filepath}`);
+    }
+    originals.push({ path: fullPath, content: fs.existsSync(fullPath) ? fs.readFileSync(fullPath, "utf8") : null });
+    fs.writeFileSync(fullPath, file.content);
+  }
+  const diff = await git.diff(["HEAD", "--stat", "--", ...filesToPatch.map((f) => f.filepath)]);
+  if (!diff.trim()) throw new FixerError("verification", "Patch made no changes.", { retryable: true });
+
+  await onProgress("Re-running tests on the patched code");
+  const result = await verify(repoDir);
+  if (!result.ok) throw new FixerError("verification", "Verification failed: ...", { retryable: true });
+
+  for (const file of filesToPatch) await git.add(file.filepath);
+  await git.raw(["-c", `user.name=${COMMIT_NAME}`, "-c", `user.email=${COMMIT_EMAIL}`, "commit", "-m", message]);
+} catch (e) {
+  for (const o of originals) {               // roll back every touched file
+    if (o.content !== null) fs.writeFileSync(o.path, o.content);
+    else if (fs.existsSync(o.path)) fs.unlinkSync(o.path);
+  }
+  await git.raw(["reset", "-q", "--", ...filesToPatch.map((f) => f.filepath)]);
+  throw e;
+}
+\end{lstlisting}
+
+\section{Missed-Webhook Recovery}
+On Render's free plan the backend sleeps, and GitHub drops webhooks it cannot deliver. Every 10 minutes (and on Sync) the backend looks for open pull requests whose latest CI failed but have no fix run, and queues one.
+\begin{lstlisting}[caption={backend/src/services/ciService.js (shortened)}]
+async function sweepMissedFailures(repoDoc) {
+  const openPrs = await PullRequest.find({ repositoryId: repoDoc._id, status: "open",
+    fromFork: { $ne: true }, headSha: { $exists: true } }).lean();
+  const queued = [];
+  for (const pr of openPrs) {
+    if (isAiFixBranch(pr.branch)) continue;
+    const failed = await CheckRun.findOne({ repositoryId: repoDoc._id, headSha: pr.headSha,
+      status: "completed", conclusion: "failure",
+      completedAt: { $gte: new Date(Date.now() - SWEEP_LOOKBACK_MS) } }).lean();
+    if (!failed) continue;
+    if (await AILog.exists({ repositoryId: repoDoc._id, headSha: pr.headSha })) continue;
+    const { job, deduped } = await enqueueCheckFailure({ repoFullName: repoDoc.fullName,
+      headSha: pr.headSha, headBranch: pr.branch, baseBranch: pr.branch,
+      prNumber: pr.number, checkName: failed.name, recovered: true }, repoDoc);
+    if (!deduped) queued.push(job.id);
+  }
+  return queued;
+}
+\end{lstlisting}
+
+\chapter{Screenshots}
+The screenshots below were taken from the live deployment (git-mind.netlify.app) on 27 November 2026 using the \code{gitmind-demo} repository. A fresh fix was run on branch \code{demo/attendance-75} for this chapter.
+\newcommand{\shot}[2]{\begin{figure}[H]\centering\fbox{\includegraphics[width=0.88\linewidth]{img/ss/#1}}\caption{#2}\end{figure}}
+\section{Repositories}
+\shot{repos.jpg}{Repositories page: the user's GitHub repositories, with gitmind-demo connected}
+\section{AI Fixes}
+\shot{ai_running.jpg}{AI Fixes page: a manual fix queued on demo/attendance-75, with live progress (``Tests pass: pushing branch and opening pull request'')}
+\shot{ai_success.jpg}{The same run finished with Success after 1 attempt in 14.7 s}
+\section{Pull Requests}
+\shot{pulls.jpg}{Pull requests page: the AI-generated fix PR \#7 with its CI result (1/1 passed, 9.0 s). Git-Mind never merges on its own}
+\section{Overview Dashboard}
+\shot{overview.jpg}{Overview: open PRs, 7-day CI pass rate, AI fix success rate, average time to fix, and the repository topology graph}
+\section{Branches and Activity}
+\shot{branches.jpg}{Branches page: the demo branches and the ai/fix-* branches created by Git-Mind}
+\shot{activity.jpg}{Activity feed: the fix run and the pull request it opened}
+\section{Generated Fix on GitHub}
+\shot{github_pr.jpg}{The fix PR on GitHub: a one-line change in src/attendance.js (\code{>} to \code{>=}), opened from an ai/fix-* branch into the failing branch}
+
+
+\chapter{Testing}
+Git-Mind was tested at three levels: automated unit and integration tests, an LLM fixer benchmark, and manual system test cases run on the live deployment.
+
+\section{Automated Unit and Integration Tests}
+The tests use Node's built-in runner (\code{node --test}) and need no network or API key. Command: \code{npm test} from \code{code/}.
+
+\begin{longtable}{p{0.06\linewidth}p{0.62\linewidth}p{0.14\linewidth}p{0.08\linewidth}}
+\toprule
+\textbf{ID} & \textbf{Test} & \textbf{Module} & \textbf{Result}\\\midrule\endhead
+U1 & CI summary: no check runs gives no CI summary & ciService & Pass\\
+U2 & CI summary: all green gives passing with wall-clock duration & ciService & Pass\\
+U3 & CI summary: any failure gives failing & ciService & Pass\\
+U4 & CI summary: still running gives pending & ciService & Pass\\
+U5 & Re-runs: only the latest run of each check counts & ciService & Pass\\
+U6 & Webhook with a valid signature is accepted & webhooks & Pass\\
+U7 & Webhook with a tampered body is rejected (401) & webhooks & Pass\\
+U8 & Missing webhook secret rejects instead of skipping verification & webhooks & Pass\\
+U9 & Failed check run on a feature branch is enqueued & eventRouter & Pass\\
+U10 & Self-trigger guard: \code{ai/fix-*} branches never re-trigger & eventRouter & Pass\\
+U11 & Successful checks and other repositories are ignored & eventRouter & Pass\\
+U12 & Auth: missing, bad and good JWT tokens & middleware & Pass\\
+U13 & Rate limit blocks after the maximum number of requests & middleware & Pass\\
+U14 & Shared fix-branch guards & shared & Pass\\
+U15 & \code{extractPatch} parses the summary and multiple files & fixerAgent & Pass\\
+U16 & Prompt injection: untrusted output cannot fake file blocks or close the tag & fixerAgent & Pass\\
+U17 & Patch validation blocks test edits and files outside the allowed set & githubOps & Pass\\
+U18 & Safety guard refuses repositories outside allowed roots & githubOps & Pass\\
+U19 & File selection: stack trace gives editable source file plus its imports & repoWorkspace & Pass\\
+U20 & End-to-end on a real local git repo: retry, then commit on success & fixer & Pass\\
+U21 & Verification failure on every attempt commits nothing & fixer & Pass\\
+U22 & Non-retryable errors fail fast with the right stage & fixer & Pass\\
+U23 & \code{createFixBranchAndCommit} export stays callable & githubOps & Pass\\
+U24 & Quota errors fail fast as \code{llm\_rate\_limited} & fixer & Pass\\
+U25 & File selection works when the repo path contains spaces & repoWorkspace & Pass\\
+U26 & Regression: a failed commit does not leave the fix staged for the next attempt & githubOps & Pass\\
+U27 & Commits use the Git-Mind identity even with no git identity configured & githubOps & Pass\\\bottomrule
+\caption{Automated test cases (27/27 passing)}
+\end{longtable}
+
+\section{System Test Cases}
+The following six test cases were executed manually on the live deployment (git-mind.netlify.app with the Render backend) on 13 November 2026, using the \code{gitmind-demo} repository, whose \code{demo/*} branches each contain one bug. All six passed.
+
+\newcommand{\tcase}[6]{%
+\subsection*{Test Case #1: #2}
+\begin{tabular}{lp{0.68\linewidth}}\toprule
+Test Case \# & #1\\ System & Git-Mind\\ Subsystem & #3\\ Designed / Executed by & Yuvraj Malik\\ Execution date & 13/11/2026\\ Description & #4\\\bottomrule
+\end{tabular}\par\smallskip
+\textbf{Pre-conditions:} #5\par\smallskip
+#6}
+\newenvironment{steps}{\par\begin{tabular}{cp{0.36\linewidth}p{0.36\linewidth}c}\toprule\textbf{Step} & \textbf{Action} & \textbf{Expected response} & \textbf{Status}\\\midrule}{\bottomrule\end{tabular}\par\medskip}
+
+\tcase{1.1}{GitHub Login}{Authentication (GitHub OAuth)}{A user can log in to Git-Mind with a GitHub account.}{The user has a GitHub account, is not logged in, and has git-mind.netlify.app open.}{\begin{steps}
+1 & Click ``Sign in with GitHub'' & Redirects to the GitHub authorization page & Pass\\
+2 & Click ``Authorize'' on GitHub & GitHub redirects back to Git-Mind & Pass\\
+3 & Wait for the page to load & Dashboard shows the user's GitHub name and avatar & Pass\\
+\end{steps}\textbf{Post-condition:} The user record is saved in the database with the GitHub token stored encrypted. \textbf{Pass}}
+
+\tcase{2.1}{Connect Repository}{Repositories / Webhooks}{A user can connect a GitHub repository and Git-Mind installs its webhook.}{User logged in (TC 1.1); \code{gitmind-demo} exists and is not yet connected.}{\begin{steps}
+1 & Open the Repositories page & Lists the user's GitHub repositories & Pass\\
+2 & Click ``Connect'' next to gitmind-demo & gitmind-demo shown as connected and selected & Pass\\
+3 & Open the Branches and Pull requests pages & Shows the repository's real branches and PRs & Pass\\
+\end{steps}\textbf{Post-condition:} A Git-Mind webhook (check\_run, pull\_request) is installed on gitmind-demo. \textbf{Pass}}
+
+\tcase{3.1}{Manual AI Fix}{AI Fixer (worker)}{A user can start a fix on a buggy branch and get a verified pull request.}{gitmind-demo connected (TC 2.1); branch \code{demo/attendance-75} has a failing test in \code{src/attendance.js}.}{\begin{steps}
+1 & Open the AI Fixes page & Shows the ``Run a fix'' panel and runs table & Pass\\
+2 & Select branch demo/attendance-75 & Branch selected in the dropdown & Pass\\
+3 & Click ``Run AI fix'' & New run appears as Running with live stages & Pass\\
+4 & Wait for the run to finish & Success, 1 attempt, ``View'' PR link (about 14 s) & Pass\\
+5 & Click ``View'' & GitHub opens a PR from an ai/fix-\ldots{} branch into demo/attendance-75 & Pass\\
+\end{steps}\textbf{Post-condition:} The PR's CI check passes, showing the patch fixed the failing test. \textbf{Pass}}
+
+\tcase{4.1}{Automatic Fix on CI Failure}{Webhooks / Job Queue / AI Fixer}{A failing CI run on a pull request makes Git-Mind open a fix PR with no user action.}{gitmind-demo connected with an active webhook; branch \code{demo/grade-boundary} has a bug in \code{src/grades.js}.}{\begin{steps}
+1 & Open a PR on GitHub from demo/grade-boundary into main & GitHub starts the CI workflow & Pass\\
+2 & Wait for CI to finish & CI fails; notification ``CI failed on demo/grade-boundary'' & Pass\\
+3 & Open the AI Fixes page & New run with trigger ``Webhook'' finishes with Success & Pass\\
+4 & Check notifications & ``AI fix ready for review'' appears & Pass\\
+\end{steps}\textbf{Post-condition:} Fix PR \#3 into demo/grade-boundary exists and its CI passes. \textbf{Pass}}
+
+\tcase{5.1}{Missed-Webhook Recovery}{CI Sync / Sweeper}{A CI failure Git-Mind never heard about is found and fixed when the user presses Sync.}{gitmind-demo connected; its webhook paused; branch \code{demo/wrong-discount} has a bug in \code{src/cart.js}.}{\begin{steps}
+1 & Open a PR from demo/wrong-discount into main & CI runs and fails; Git-Mind receives no event & Pass\\
+2 & Click ``Sync'' in the top bar & The repository's checks are refreshed & Pass\\
+3 & Open the AI Fixes page & New run for src/cart.js finishes with Success & Pass\\
+4 & Re-enable the webhook & GitHub shows the webhook as active & Pass\\
+\end{steps}\textbf{Post-condition:} Fix PR \#6 into demo/wrong-discount exists and its CI passes. \textbf{Pass}}
+
+\tcase{6.1}{Merge Fix from Dashboard}{Pull Requests}{A human reviewer can merge a verified fix PR from the dashboard.}{Fix PR \#3 exists with passing CI (TC 4.1); original PR \#2 has failing CI.}{\begin{steps}
+1 & Open the Pull requests page & Lists PR \#3 with a passing CI badge & Pass\\
+2 & Click ``Merge'' on PR \#3 & PR \#3 shown as Merged & Pass\\
+3 & Wait for CI on PR \#2 to re-run & PR \#2's CI badge changes from failed to passed & Pass\\
+\end{steps}\textbf{Post-condition:} PR \#3 is merged by the user and demo/grade-boundary contains the fix. \textbf{Pass}}
+
+\section{Test Summary}
+\begin{table}[H]\centering
+\begin{tabular}{lccc}\toprule
+Level & Cases & Passed & Failed\\\midrule
+Automated unit/integration & 27 & 27 & 0\\
+System test cases (live) & 6 & 6 & 0\\
+Fixer benchmark (valid runs) & 14 & 14 & 0\\\bottomrule
+\end{tabular}\caption{Overall test results}\end{table}
 
 \chapter{Results and Evaluation}
 \section{Testing Methodology}
