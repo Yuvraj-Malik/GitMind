@@ -1,0 +1,197 @@
+\documentclass[11pt,a4paper]{report}
+\usepackage[margin=1in]{geometry}
+\usepackage{graphicx,float,booktabs,tabularx,enumitem,xcolor,fancyhdr}
+\usepackage[hidelinks]{hyperref}
+\usepackage{titlesec}
+\titleformat{\chapter}[display]{\normalfont\huge\bfseries\raggedleft}{\chaptertitlename\ \thechapter}{10pt}{\Huge\centering}
+\pagestyle{fancy}\fancyhf{}\fancyhead[L]{\thepage\ \ UCS503P -- Software Engineering Project}\renewcommand{\headrulewidth}{0pt}
+\fancypagestyle{plain}{\fancyhf{}\fancyfoot[C]{\thepage}}
+\setlist{itemsep=2pt}
+\newcommand{\code}[1]{\texttt{#1}}
+
+\begin{document}
+\begin{titlepage}\centering
+{\large UCS503P -- Software Engineering Project\par}\vspace{3cm}
+{\Huge\bfseries Git-Mind\par}\vspace{0.4cm}
+{\Large A Verification-Gated, Human-in-the-Loop CI/CD Assistant\par}\vspace{0.4cm}
+{\large Final Project Report\par}\vspace{2.5cm}
+{\large\bfseries Submitted by:\par}\vspace{0.3cm}
+\begin{tabular}{ll}
+1024030368 & Mohit Srivastav\\ 1024030361 & Seerat\\ 1024030384 & Shreyas Tiwari\\ 1024030353 & Yuvraj Malik
+\end{tabular}\par\vspace{0.4cm}
+Group: 3C41 \quad BE Third Year, CSE\par\vspace{2cm}
+{\large\bfseries Submitted to:\par} Miss Nisha Thakur\par\vfill
+Computer Science and Engineering Department\par
+Thapar Institute of Engineering and Technology, Patiala\par
+November 2026
+\end{titlepage}
+
+\tableofcontents
+\listoffigures
+
+\chapter{Introduction}
+\section{Background and Context}
+Continuous integration (CI) gives fast feedback on code changes, but a failed test or build still interrupts a developer. Even small faults such as a missing import, an off-by-one error or wrong error handling need someone to read the log, find the relevant code, write a patch and rerun the tests. Git-Mind is a web-based assistant that takes over this routine work while keeping a human in control of every change.
+
+The system combines a React dashboard, an Express API, a separate Redis/BullMQ-driven AI worker, MongoDB persistence and a Gemini-based fixer. A failed GitHub check run (or a manual trigger from the dashboard) creates a repair job. The worker clones the target repository at the failing commit, runs its real test command, asks the model for a patch, re-runs the same tests, and opens a pull request only if they pass. It never merges: a developer always makes the final decision. The deployed dashboard is available at \url{https://git-mind.netlify.app}.
+
+\subsection{Problem Statement}
+Automated repair tools can produce plausible patches without proving that they keep the expected behaviour, and unverified automation is risky when it can write to a shared repository. The project addresses this question: \emph{how can routine, deterministic CI failures be turned into candidate fixes without letting untested AI output bypass developer review?}
+
+\section{Project Objectives}
+\begin{enumerate}
+\item Build an event-driven workflow that receives a failed CI check and queues a repair job without blocking the API service.
+\item Generate candidate fixes from failure context and source files, with at most three attempts for recoverable failures.
+\item Verify every candidate with the project's own test command before committing, and roll back failed attempts.
+\item Deliver verified changes through a separate branch and pull request, keeping a mandatory human review and merge.
+\item Provide an observable dashboard showing repositories, pull requests, CI status, AI-fix progress and logs.
+\end{enumerate}
+
+\section{Progress Since the Mid-Semester (MST) Evaluation}
+The MST report (18 September 2026) described a prototype in which the fixer ran inside the HTTP request, worked only on a bundled test repository and had several open issues. The main changes made since then are listed below and described in the following chapters.
+\begin{itemize}
+\item \textbf{Asynchronous architecture (8 Oct).} The manual trigger now enqueues a BullMQ job and returns \code{202 Accepted}; the AI worker runs as a separate process, and the backend no longer imports it. Progress flows back over a Redis pub/sub channel (\code{gitmind:events}) to Socket.io.
+\item \textbf{Real repository support (8 Oct).} The worker clones or fetches the target repository at the failing SHA, installs dependencies, runs the real test command (\code{FIX\_TEST\_COMMAND} or a committed \code{.gitmind.json}), locates files from stack traces and local imports, supports multi-file patches and opens the PR into the failing branch.
+\item \textbf{Fixer quality (8 Oct).} Failing tests are sent to the model as read-only context, untrusted output is fenced, patches that touch tests or files that were not offered are rejected, no-op patches are rejected, and the failure stage is tracked explicitly.
+\item \textbf{Security hardening (8 Oct).} No fallback JWT secret, mandatory webhook secret, repository allowlist, self-trigger guard for \code{ai/fix-*} branches, de-duplication by repository and commit, authentication and rate limiting on mutating routes, secrets stripped from the environment of untrusted test commands.
+\item \textbf{Multi-user sign-in (8 Oct).} Any GitHub user can sign in; notifications and live events are scoped per user, and the local sandbox is restricted to its owner. User GitHub tokens are stored AES-encrypted.
+\item \textbf{UML design (9--30 Oct).} Class, Component and Deployment diagrams were added to the existing Use Case, Activity, Sequence, Collaboration and Swimlane diagrams.
+\item \textbf{CI visibility and reliability (12 Nov).} A new \code{CheckRun} model stores every check run; the dashboard shows CI results, build times, the 7-day pass rate and live step-by-step fix progress; failed runs can be re-run; a periodic sweep recovers missed webhooks. The placeholder RAG/Qdrant code was removed.
+\item \textbf{Robustness (13 Nov).} Commits no longer fail on servers without a configured git identity, and staged changes are cleared between attempts.
+\end{itemize}
+
+\chapter{Methodology and Design}
+\section{System Architecture}
+Git-Mind is a Node.js monorepo with four workspaces: \code{frontend}, \code{backend}, \code{ai-worker} and \code{shared}. Failure ingestion is separated from LLM-bound repair work, so webhooks get a fast response while long jobs run independently.
+
+\subsection{High-Level Design}
+\begin{verbatim}
+GitHub check_run (failure) --> POST /webhooks/github   (HMAC verified)
+Dashboard ------------------> POST /repos/:id/trigger-fix (JWT, rate limited)
+                                   |  202 { jobId }
+                                   v
+                 BullMQ "git-mind-jobs"  (jobId = repo + sha -> dedupe)
+                                   v
+     ai-worker: clone/fetch -> run tests -> Gemini -> patch -> re-run tests
+                -> commit -> push -> open PR (never merges)
+                                   |  Redis "gitmind:events"
+                                   v
+     backend -> Socket.io -> AI_FIX_STARTED / COMPLETED / FAILED / NEW_PR_CREATED
+\end{verbatim}
+
+\subsection{Technical Stack}
+\begin{itemize}
+\item \textbf{Frontend:} React, Vite, React Router, Zustand, Axios, Socket.io client, Firebase GitHub authentication; deployed on Netlify.
+\item \textbf{Backend:} Node.js, Express, Socket.io, Octokit, JWT, Mongoose; deployed on Render.
+\item \textbf{Asynchronous processing:} BullMQ on Redis (Upstash), with a dedicated AI worker process.
+\item \textbf{AI:} LangChain with Google Gemini (\code{gemini-2.5-flash}, temperature 0).
+\item \textbf{Data:} MongoDB Atlas; shared Mongoose models \code{User}, \code{Repository}, \code{PullRequest}, \code{AILog}, \code{CheckRun}, \code{Notification}.
+\item \textbf{Local development:} Docker Compose for MongoDB and Redis. All hosted services use free tiers.
+\end{itemize}
+
+\section{UML Design}
+\subsection{Use Case Diagram}
+The actors are the developer, GitHub and the AI worker. The developer signs in, connects repositories, views pull requests and CI status, triggers or re-runs a fix and reviews and merges the resulting PR; GitHub delivers check-run and pull-request events.
+\begin{figure}[H]\centering\includegraphics[width=0.85\linewidth]{img/UseCase.png}\caption{Use Case diagram}\end{figure}
+
+\subsection{Class Diagram}
+The class diagram shows the backend controllers and services, the worker classes (\code{FixJob}, \code{FixerAgent}, Git operations, repository workspace) and the shared persistence models.
+\begin{figure}[H]\centering\includegraphics[width=\linewidth]{img/ClassDiagram.png}\caption{Class diagram}\end{figure}
+
+\subsection{Component Diagram}
+The React build (\code{app.js}) depends on the Express server; both the server and the worker depend on the shared models package, BullMQ and Octokit, and the worker additionally depends on LangChain.
+\begin{figure}[H]\centering\includegraphics[width=0.95\linewidth]{img/ComponentDiagram.png}\caption{Component diagram}\end{figure}
+
+\subsection{Deployment Diagram}
+The frontend is served from the Netlify CDN; the Express API, Socket.io and the AI worker run on Render; MongoDB Atlas, Upstash Redis, GitHub and Google Gemini are reached over HTTPS/TLS.
+\begin{figure}[H]\centering\includegraphics[width=0.95\linewidth]{img/Deployment.png}\caption{Deployment diagram}\end{figure}
+
+\subsection{Activity Diagram}
+\begin{figure}[H]\centering\includegraphics[width=0.7\linewidth]{img/Activity.jpeg}\caption{Activity diagram of the fix workflow}\end{figure}
+
+\subsection{Sequence Diagram}
+\begin{figure}[H]\centering\includegraphics[width=\linewidth]{img/Sequence.jpeg}\caption{Sequence diagram from failed check run to pull request}\end{figure}
+
+\subsection{Collaboration Diagram}
+\begin{figure}[H]\centering\includegraphics[width=0.95\linewidth]{img/Collaboration.jpg}\caption{Collaboration diagram}\end{figure}
+
+\subsection{Swimlane Diagram}
+\begin{figure}[H]\centering\includegraphics[width=0.9\linewidth]{img/Swimlane.jpg}\caption{Swimlane diagram}\end{figure}
+
+\section{Implementation Details}
+\subsection{Failure Ingestion and Job Queue}
+\code{POST /webhooks/github} rejects every request when the secret is unset or the HMAC signature is wrong, and answers GitHub's \code{ping}. Only completed, failed \code{check\_run} events on allowed repositories are acted on; branches named \code{ai/fix-*} never trigger the fixer, preventing feedback loops. The job id is the repository plus head SHA, so duplicate deliveries create only one job. Every check run is also stored in the \code{CheckRun} collection.
+
+Because Render's free plan sleeps and GitHub drops webhooks it cannot deliver, \code{ciService} runs every 10 minutes (and after each Sync), pulls check runs for open PRs and queues a fix for any recent failure with no run. The repo-plus-commit job id makes duplicate runs impossible.
+
+\subsection{Verification-Gated Fixer}
+For each job the worker prepares a workspace at the failing commit, installs dependencies (with secrets stripped from the environment) and runs the test command to capture the failure. A preflight check detects an expired or invalid GitHub token before the model is called. The prompt contains the fenced error log (treated as untrusted data, as a prompt-injection defence), the candidate source files and the failing tests as read-only context. The response is validated: it may edit only the offered files, never test files, and must change something. The patch is applied, the same test command is re-run, and only a passing result is committed, pushed to a new \code{ai/fix-...} branch and submitted as a pull request into the failing branch. A failed attempt is rolled back and staged changes are cleared before the next attempt (maximum three, configurable). Non-recoverable errors, such as missing configuration or PR-creation failure, fail fast instead of retrying.
+
+\subsection{Dashboard and Observability}
+Routes are protected by GitHub sign-in. The Overview page shows the 7-day CI pass rate and average build time; the Pull Requests page shows each PR's CI result and build time; the AI Fixes page shows live progress for each run (cloning, installing, running tests, attempt $n$/3, opening the PR) and a Re-run button for failed or skipped runs (\code{POST /ai/logs/:id/retry}). Repositories, Branches, Activity and Settings pages complete the workspace. Each run is stored as a single \code{AILog} (queued $\to$ running $\to$ success/failed/skipped) with failing stage, attempt count, branch, PR URL, affected files and raw test output. Metrics that are not actually measured are shown as ``N/A'' rather than invented.
+
+\chapter{Results and Evaluation}
+\section{Testing Methodology}
+\textbf{Automated tests.} The backend has a \code{node --test} suite covering webhook signature checks, guards, authentication, rate limiting and the CI service. The worker suite covers error extraction, injection fencing, patch validation and real local-git retry and rollback. All 27 tests (13 backend, 14 worker) pass and need no network access.
+
+\textbf{Fixer benchmark.} An eight-case JavaScript benchmark covers missing imports, off-by-one errors, logic errors, array-method mistakes, cross-file behaviour, misleading comments, wrong error handling and stateful behaviour. \code{scripts/benchmark.js} runs each case several times against Gemini without pushing, and also verifies with the case's own test.
+
+\section{Performance Metrics}
+\begin{table}[H]\centering
+\begin{tabularx}{\linewidth}{lccX}\toprule
+Metric & MST (Sep) & Final (Oct) & Note\\\midrule
+Benchmark cases & 8 & 8 & Curated JavaScript bugs\\
+Passing cases & 7/8 & 14/14 valid runs & Final run is partial (see below)\\
+Cross-file case & pass, flagged ``gamed'' & 1/1 & Test edits now rejected, so gaming is blocked\\
+Stateful case & 0/1 & 1/1 & Fixed by showing the model the test\\
+First-attempt fixes & -- & 14/14 & Trivial case previously needed a retry\\
+Max attempts & 3 & 3 & Configurable\\
+Automatic merges & 0 & 0 & Human review is mandatory\\
+Automated tests & none & 27/27 & Backend 13, worker 14\\\bottomrule
+\end{tabularx}\caption{Validation results before and after the MST evaluation}\end{table}
+
+The final benchmark (8 October, \code{gemini-2.5-flash}, temperature 0) completed three runs each for cases 01--04 and one run each for 05 and 08. The remaining runs, and cases 06 and 07, could not be executed because the Gemini free-tier quota was exhausted (HTTP 429); these runs are not counted.
+
+\section{Analysis}
+The redesigned fixer addresses both weaknesses reported at the MST: the stateful case now passes because the model sees the test that defines the expected behaviour, and the cross-file ``gamed'' result can no longer happen because patches that modify tests are rejected. Verification now uses the project's real test command rather than a single matching test file, and nothing is committed unless it passes.
+
+The evidence is still limited to a small, deterministic JavaScript benchmark, and the final run is incomplete because of API quota limits. Production reliability, latency under concurrent load and other languages have not been measured. These limits are stated explicitly so that the benchmark is not read as a deployment claim.
+
+\section{Project Timeline}
+\begin{figure}[H]\centering\includegraphics[width=\linewidth]{img/gantt_chart.jpeg}\caption{Gantt chart (updated to the latest commits)}\end{figure}
+
+\chapter{Conclusion}
+\section{Summary of Work}
+Git-Mind implements human-in-the-loop CI-failure remediation. It receives failure events (or recovers missed ones), queues repair jobs, lets a separate worker propose patches with Gemini, verifies them with the project's real tests, and opens a pull request for a human reviewer. Since the MST it has moved from an in-request prototype on a bundled repository to an asynchronous, multi-user, deployed system that works on real GitHub repositories, with a full UML design.
+
+\section{Key Findings}
+\begin{itemize}
+\item Verification before commit is a practical control against untested AI patches.
+\item Giving the model the failing test as read-only context, and forbidding it from editing tests, improved both correctness (stateful case) and honesty (no gamed passes).
+\item Delivering fixes as pull requests keeps the developer in charge: the AI prepares, the human decides.
+\item On free-tier hosting, webhooks alone are not reliable; a periodic recovery sweep is necessary.
+\end{itemize}
+
+\section{Future Work and Recommendations}
+\begin{enumerate}
+\item Complete the full benchmark matrix (3+ runs for every case) once API quota allows, and add real-world CI failures.
+\item Measure time-to-pull-request, reviewer acceptance rate and queue behaviour under concurrent load.
+\item Support languages and test runners beyond JavaScript/Node.js.
+\item Re-introduce a codebase question-answering feature only once it can return grounded, cited answers.
+\end{enumerate}
+
+\section{Final Remarks}
+An AI repair assistant can be useful without being autonomous. Git-Mind's value comes from combining code generation with verification, auditability, scoped permissions and human review, and its capabilities should grow only where the evidence supports them.
+
+\begin{thebibliography}{9}
+\bibitem{bull} Taskforce.sh. \emph{BullMQ Documentation}. \url{https://docs.bullmq.io/}
+\bibitem{gha} GitHub. \emph{About webhooks}. \url{https://docs.github.com/en/webhooks/about-webhooks}
+\bibitem{ghp} GitHub. \emph{REST API endpoints for pull requests}. \url{https://docs.github.com/en/rest/pulls/pulls}
+\bibitem{gem} Google. \emph{Gemini API Documentation}. \url{https://ai.google.dev/gemini-api/docs}
+\bibitem{lc} LangChain. \emph{LangChain.js Documentation}. \url{https://js.langchain.com/}
+\bibitem{react} Meta Open Source. \emph{React Documentation}. \url{https://react.dev/}
+\bibitem{mongo} MongoDB, Inc. \emph{MongoDB Documentation}. \url{https://www.mongodb.com/docs/}
+\bibitem{sio} Socket.IO. \emph{Socket.IO Documentation}. \url{https://socket.io/docs/}
+\bibitem{dock} Docker, Inc. \emph{Docker Compose Documentation}. \url{https://docs.docker.com/compose/}
+\end{thebibliography}
+\end{document}
